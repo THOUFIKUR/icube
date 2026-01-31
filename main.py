@@ -26,6 +26,7 @@ from utils.telegram import TelegramNotifier
 from utils.reports import ReportGenerator
 from utils.analytics import Analytics
 from utils.admin import AdminManager
+from utils.behaviour import BehaviourDetector
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 
@@ -55,15 +56,25 @@ class SmartAttendanceSystem:
         self.telegram = TelegramNotifier()
         self.report_generator = ReportGenerator()
         self.analytics = Analytics()
+        self.analytics = Analytics()
         self.admin = AdminManager()
+        self.behaviour_detector = BehaviourDetector()
+
+        # Behaviour data storage
+        self.behaviour_events = []  # List of events for the report
 
         # State variables
         self.is_auto_mode = False
         self.is_manual_mode = False
         self.manual_timer = 0
         self.current_period = None
+        self.frame_count = 0  # Counter for throttling
         self.marked_students = set()  # Track marked students for current period
         self.attendance_records = []  # Store attendance for current session
+
+        # Frame skipping storage
+        self.last_recognized_faces = []
+        self.last_face_locations = []
 
         # Initialize database
         self.init_database()
@@ -474,6 +485,53 @@ class SmartAttendanceSystem:
         self.log_text.configure(state=tk.DISABLED)
         logger.info(message)
 
+    def log_behaviour_event(self, event):
+        """Log behaviour event securely"""
+        # event: {roll, name, behaviour, time}
+        # Deduplicate: Don't log same behaviour for same student in same minute?
+        # Requirement: "If 5 students use phones -> log all 5"
+        # "Log once per student per period"
+
+        key = (event["roll"], event["behaviour"], self.current_period)
+
+        # Check if already logged this session
+        found = False
+        for ex_event in self.behaviour_events:
+            # ex_event is dict. stored key?
+            if (
+                ex_event["roll"] == event["roll"]
+                and ex_event["behaviour"] == event["behaviour"]
+                and ex_event.get("period") == self.current_period
+            ):  # We'll add period to event
+                found = True
+                break
+
+        if not found:
+            event["period"] = self.current_period
+
+            # Get name if missing (e.g. from sleeping detector)
+            if "name" not in event or event["name"] == "Unknown":
+                # query db or known faces?
+                # We can try to use known_names from face_recognition module if accessible
+                # or just look up in DB
+                try:
+                    conn = sqlite3.connect("database/attendance.db")
+                    cursor = conn.cursor()
+                    cursor.execute(
+                        "SELECT name FROM students WHERE roll=?", (event["roll"],)
+                    )
+                    res = cursor.fetchone()
+                    conn.close()
+                    if res:
+                        event["name"] = res[0]
+                except:
+                    pass
+
+            self.behaviour_events.append(event)
+            self.log_message(
+                f"⚠ BEHAVIOUR: {event['name']} ({event['roll']}) - {event['behaviour']}"
+            )
+
     def start_auto_mode(self):
         """Start automatic attendance mode"""
         if not self.admin.is_authenticated:
@@ -527,7 +585,7 @@ class SmartAttendanceSystem:
             return
 
         self.is_manual_mode = True
-        self.manual_timer = 10
+        self.manual_timer = 5
         # Use timestamp as unique session ID for manual mode (allows multiple sessions per day)
         self.current_period = int(
             datetime.now().strftime("%H%M%S")
@@ -543,7 +601,7 @@ class SmartAttendanceSystem:
             self.btn_auto.config(state=tk.DISABLED)
             self.btn_manual.config(state=tk.DISABLED)
             self.btn_stop.config(state=tk.NORMAL)
-            self.lbl_camera.config(text="Camera: ON (Manual Mode - 10s)", fg="blue")
+            self.lbl_camera.config(text="Camera: ON (Manual Mode - 5s)", fg="blue")
             self.log_message(f"Manual mode started (Session: {self.current_period})")
         else:
             messagebox.showerror("Camera Error", "Failed to initialize camera")
@@ -591,8 +649,15 @@ class SmartAttendanceSystem:
             if self.is_auto_mode:
                 status = self.scheduler.get_attendance_status()
             else:
-                # Manual mode: 0-2s Present, 2-4s Late Entry, remaining Absent
-                elapsed = 10 - self.manual_timer
+                # Manual mode: Calculate elapsed time from START (not remaining time)
+                # Timer counts DOWN from 5 to 0
+                # So elapsed time = (initial_timer - current_timer)
+                initial_timer = 5  # Your manual_timer starts at 5
+                elapsed = initial_timer - self.manual_timer
+
+                # 0-2s from start = Present
+                # 2-4s from start = Late Entry
+                # 4s+ from start = Absent
                 if elapsed <= 2:
                     status = "Present"
                 elif elapsed <= 4:
@@ -723,6 +788,7 @@ class SmartAttendanceSystem:
 
             # Process camera frame
             if self.camera_manager.is_active():
+                self.frame_count += 1
                 frame = self.camera_manager.read_frame()
 
                 if frame is not None:
@@ -745,6 +811,7 @@ class SmartAttendanceSystem:
                         recognized_faces, face_locations
                     ):
                         if roll in validated_rolls:
+                            # Liveness check (optional for attendance, not for behaviour)
                             is_live = self.liveness_detector.validate_liveness(
                                 frame, location
                             )
@@ -753,11 +820,73 @@ class SmartAttendanceSystem:
                                 self.mark_attendance(name, roll, confidence)
                             else:
                                 self.log_message("⚠ Liveness check failed")
+                                # Note: Behaviour detection still works even if liveness fails
 
                     # 5. Draw boxes + names / Unknown
                     frame = self.face_recognition.draw_face_boxes(
                         frame, recognized_faces
                     )
+
+                    # 5. Draw boxes + names / Unknown
+                    frame = self.face_recognition.draw_face_boxes(
+                        frame, recognized_faces
+                    )
+
+                    # ------------------------------------------------------
+                    # BEHAVIOUR DETECTION (ADD-ONLY EXTENSION)
+                    # Works in both Auto Mode and Manual Mode
+                    # ------------------------------------------------------
+                    if self.is_auto_mode or self.is_manual_mode:
+                        # Create active rolls dict for sleeping detection
+                        active_rolls = {
+                            roll: name for name, roll, _ in recognized_faces if roll
+                        }
+
+                        # Create face locations dict for phone proximity
+                        face_loc_dict = {}
+                        for (name, roll, _), loc in zip(
+                            recognized_faces, face_locations
+                        ):
+                            if roll:
+                                face_loc_dict[roll] = loc
+
+                        # Run enhanced behaviour detection
+                        events = self.behaviour_detector.detect_behaviour(
+                            frame, active_rolls, face_loc_dict
+                        )
+
+                        # Log behaviour events
+                        for event in events:
+                            self.log_behaviour_event(event)
+
+                        # VISUALIZATION: Draw red boxes around detected phones
+                        detected_phones = self.behaviour_detector.get_detected_phones()
+                        for phone_data in detected_phones:
+                            px1, py1, px2, py2 = phone_data["box"]
+                            roll = phone_data["roll"]
+                            name = phone_data["name"]
+
+                            # Draw red rectangle around phone
+                            cv2.rectangle(
+                                frame,
+                                (int(px1), int(py1)),
+                                (int(px2), int(py2)),
+                                (0, 0, 255),  # Red color (BGR)
+                                2,  # Thickness
+                            )
+
+                            # Add "MOBILE USAGE" label
+                            label = "MOBILE USAGE"
+                            label_y = int(py1) - 10 if int(py1) > 30 else int(py2) + 20
+                            cv2.putText(
+                                frame,
+                                label,
+                                (int(px1), label_y),
+                                cv2.FONT_HERSHEY_SIMPLEX,
+                                0.5,
+                                (0, 0, 255),  # Red
+                                2,
+                            )
 
                     # 6. Display frame
                     self.display_frame(frame)
@@ -797,6 +926,45 @@ class SmartAttendanceSystem:
             current_date = datetime.now().strftime("%Y-%m-%d")
             current_time = datetime.now().strftime("%H:%M:%S")
             period = self.current_period if self.current_period else 0
+
+            # Pass behaviour data to report generator - COMPREHENSIVE FORMAT
+            behaviour_data = [
+                (
+                    e["roll"],
+                    e["name"],
+                    e.get("period", period),
+                    e["behaviour"],
+                    e.get("method", "N/A"),
+                    e.get("confidence", "N/A"),
+                    e["time"],
+                    e.get("duration", "—"),
+                    e.get("frames", "—"),
+                    e.get("remarks", "—"),
+                )
+                for e in self.behaviour_events
+                if mode == "manual"
+                or e.get("period") == period  # Filter by period if auto
+            ]
+
+            # DEBUG: Log behaviour data
+            logger.info(f"DEBUG: Total behaviour_events: {len(self.behaviour_events)}")
+            logger.info(
+                f"DEBUG: Filtered behaviour_data for report: {len(behaviour_data)}"
+            )
+            if behaviour_data:
+                logger.info(f"DEBUG: First behaviour item: {behaviour_data[0]}")
+            self.log_message(f"Behaviour events to report: {len(behaviour_data)}")
+
+            # NOTE: Reports module needs update to accept behaviour_data
+            self.report_generator.generate_both_reports_with_behaviour(
+                self.attendance_records, current_date, period, behaviour_data, mode
+            )
+
+            if mode == "manual":
+                messagebox.showinfo(
+                    "Reports Generated",
+                    "Attendance and Behaviour reports generated successfully.",
+                )
 
             # Get all students from database
             conn = sqlite3.connect("database/attendance.db")
@@ -847,9 +1015,34 @@ class SmartAttendanceSystem:
                 f"Generating report with {len(present_rolls)} present, {len(all_students) - len(present_rolls)} absent"
             )
 
-            # Generate reports with complete data
-            excel_path, pdf_path = self.report_generator.generate_both_reports(
-                complete_records, current_date, period, mode
+            # Prepare behaviour data - COMPREHENSIVE FORMAT
+            behaviour_data = [
+                (
+                    e["roll"],
+                    e["name"],
+                    e.get("period", period),
+                    e["behaviour"],
+                    e.get("method", "N/A"),
+                    e.get("confidence", "N/A"),
+                    e["time"],
+                    e.get("duration", "—"),
+                    e.get("frames", "—"),
+                    e.get("remarks", "—"),
+                )
+                for e in self.behaviour_events
+                if mode == "manual" or e.get("period") == period
+            ]
+
+            # DEBUG: Log behaviour data
+            logger.info(f"DEBUG: Total behaviour_events: {len(self.behaviour_events)}")
+            logger.info(f"DEBUG: Filtered behaviour_data: {len(behaviour_data)}")
+            self.log_message(f"Behaviour events in report: {len(behaviour_data)}")
+
+            # Generate reports with complete data INCLUDING BEHAVIOUR
+            excel_path, pdf_path = (
+                self.report_generator.generate_both_reports_with_behaviour(
+                    complete_records, current_date, period, behaviour_data, mode
+                )
             )
 
             if excel_path and pdf_path:

@@ -21,27 +21,50 @@ class CameraManager:
         self.is_running = False
         
     def initialize(self):
-        """Initialize camera with error handling"""
+        """Initialize camera with error handling and USB preference"""
         try:
             with self.lock:
                 if self.capture is not None:
                     logger.warning("Camera already initialized")
                     return True
-                    
-                self.capture = cv2.VideoCapture(self.camera_index)
                 
-                if not self.capture.isOpened():
-                    logger.error("Failed to open camera")
-                    return False
+                # Camera indices to try: preference for external (1, 2) then internal (0)
+                # Usually 0 is internal, 1/2 are external USB
+                indices_to_try = [1, 2, 0]
                 
-                # Set camera properties for better performance
-                self.capture.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-                self.capture.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-                self.capture.set(cv2.CAP_PROP_FPS, 30)
+                # Backends to try on Windows
+                backends = [cv2.CAP_DSHOW, cv2.CAP_ANY]
                 
-                self.is_running = True
-                logger.info("Camera initialized successfully")
-                return True
+                for index in indices_to_try:
+                    for backend in backends:
+                        try:
+                            logger.info(f"Trying camera index {index} with backend {backend}...")
+                            cap = cv2.VideoCapture(index, backend)
+                            
+                            if cap.isOpened():
+                                # Verify we can actually read a frame
+                                ret, frame = cap.read()
+                                if ret and frame is not None:
+                                    logger.info(f"Successfully opened camera {index}")
+                                    self.capture = cap
+                                    self.camera_index = index
+                                    
+                                    # Set camera properties for better performance
+                                    self.capture.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+                                    self.capture.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+                                    self.capture.set(cv2.CAP_PROP_FPS, 30)
+                                    
+                                    self.is_running = True
+                                    return True
+                                else:
+                                    cap.release()
+                        except Exception as e:
+                            logger.warning(f"Failed to open index {index}: {e}")
+                            if 'cap' in locals() and cap is not None:
+                                cap.release()
+                                
+                logger.error("Failed to open any camera")
+                return False
                 
         except Exception as e:
             logger.error(f"Camera initialization error: {e}")

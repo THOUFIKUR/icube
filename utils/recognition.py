@@ -81,10 +81,37 @@ class FaceRecognition:
     # MULTI-FACE RECOGNITION
     # --------------------------------------------------
     def recognize_faces(self, frame):
+        from utils import config
+
         results = []
         try:
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            locations = face_recognition.face_locations(rgb)
+
+            # Distance improvement: Optional upscaling
+            scale_factor = (
+                config.CNN_SCALE_FACTOR if hasattr(config, "CNN_SCALE_FACTOR") else 1.0
+            )
+            if scale_factor > 1.0:
+                rgb = cv2.resize(rgb, (0, 0), fx=scale_factor, fy=scale_factor)
+
+            # Use configured model (hog or cnn)
+            model = "cnn" if getattr(config, "USE_CNN_DETECTION", False) else "hog"
+            locations = face_recognition.face_locations(rgb, model=model)
+
+            # Scale locations back if upscaled
+            if scale_factor > 1.0:
+                scaled_locations = []
+                for top, right, bottom, left in locations:
+                    scaled_locations.append(
+                        (
+                            int(top / scale_factor),
+                            int(right / scale_factor),
+                            int(bottom / scale_factor),
+                            int(left / scale_factor),
+                        )
+                    )
+                locations = scaled_locations
+
             encodings = face_recognition.face_encodings(rgb, locations)
 
             for encoding in encodings:
